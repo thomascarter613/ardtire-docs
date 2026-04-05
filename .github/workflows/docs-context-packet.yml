@@ -1,0 +1,540 @@
+name: Docs Context Packet
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    branches:
+      - main
+      - master
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Optional base ref or SHA to diff from"
+        required: false
+        default: ""
+      head_ref:
+        description: "Optional head ref or SHA to diff to"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: docs-context-packet-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-context-packet:
+    name: Build docs-to-context handoff packet
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve diff range
+        id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base_sha="${{ github.event.pull_request.base.sha }}"
+            head_sha="${{ github.event.pull_request.head.sha }}"
+            base_label="${{ github.event.pull_request.base.ref }}"
+            head_label="${{ github.event.pull_request.head.ref }}"
+            pr_number="${{ github.event.pull_request.number }}"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            base_sha="${{ github.event.before }}"
+            head_sha="${{ github.sha }}"
+            base_label="${{ github.event.repository.default_branch }}"
+            head_label="${{ github.ref_name }}"
+            pr_number=""
+
+            if [[ "$base_sha" == "$ZERO_SHA" || -z "$base_sha" ]]; then
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+              fi
+            fi
+          else
+            input_base="${{ github.event.inputs.base_ref }}"
+            input_head="${{ github.event.inputs.head_ref }}"
+            pr_number=""
+
+            if [[ -n "$input_base" ]]; then
+              base_sha="$(git rev-parse "$input_base")"
+              base_label="$input_base"
+            else
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+                base_label="HEAD~1"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+                base_label="initial-commit"
+              fi
+            fi
+
+            if [[ -n "$input_head" ]]; then
+              head_sha="$(git rev-parse "$input_head")"
+              head_label="$input_head"
+            else
+              head_sha="$(git rev-parse HEAD)"
+              head_label="HEAD"
+            fi
+          fi
+
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "base_label=$base_label" >> "$GITHUB_OUTPUT"
+          echo "head_label=$head_label" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
+      - name: Collect changed files and commits
+        id: collect
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+
+          base_sha="${{ steps.range.outputs.base_sha }}"
+          head_sha="${{ steps.range.outputs.head_sha }}"
+
+          git diff --name-only "$base_sha" "$head_sha" | sed '/^\s*$/d' > artifacts/changed-files.txt || true
+          git log --no-merges --pretty=format:'%h%x09%s' "$base_sha..$head_sha" > artifacts/commit-list.txt || true
+          git diff --shortstat "$base_sha" "$head_sha" > artifacts/diff-shortstat.txt || true
+
+          if [[ -s artifacts/changed-files.txt ]]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "changed_count=$(wc -l < artifacts/changed-files.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "changed_count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate docs context packet
+        id: packet
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          BASE_LABEL: ${{ steps.range.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.range.outputs.head_label }}
+          PR_NUMBER: ${{ steps.range.outputs.pr_number }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          python <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          artifacts_dir = Path("artifacts")
+          changed_files_path = artifacts_dir / "changed-files.txt"
+          commit_list_path = artifacts_dir / "commit-list.txt"
+          shortstat_path = artifacts_dir / "diff-shortstat.txt"
+
+          changed_files = []
+          if changed_files_path.exists():
+            changed_files = [
+              line.strip()
+              for line in changed_files_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          commits = []
+          if commit_list_path.exists():
+            commits = [
+              line.rstrip()
+              for line in commit_list_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          shortstat = ""
+          if shortstat_path.exists():
+            shortstat = shortstat_path.read_text(encoding="utf-8").strip()
+
+          lowered_paths = [p.lower() for p in changed_files]
+
+          def is_markdown(path: str) -> bool:
+            p = path.lower()
+            return p.endswith(".md") or p.endswith(".mdx")
+
+          def bucket_for(path: str) -> str:
+            p = path.lower()
+            if p.startswith("docs/"):
+              return "docs-content"
+            if p.startswith("blog/"):
+              return "blog-content"
+            if p.startswith("src/pages/") or p.startswith("pages/") or p.startswith("app/"):
+              return "page-routes"
+            if p.startswith("src/components/") or p.startswith("src/theme/") or p.startswith("components/"):
+              return "theme-components"
+            if p.startswith("src/css/") or p.endswith(".css") or p.endswith(".scss"):
+              return "styles"
+            if p.startswith("static/") or p.startswith("public/"):
+              return "static-assets"
+            if p.startswith(".github/workflows/"):
+              return "automation"
+            if p in {
+              "package.json",
+              "package-lock.json",
+              "pnpm-lock.yaml",
+              "yarn.lock",
+              "docusaurus.config.js",
+              "docusaurus.config.ts",
+              "sidebars.js",
+              "sidebars.ts",
+              "mkdocs.yml",
+              "astro.config.mjs",
+              "astro.config.js",
+              "next.config.js",
+              "vite.config.ts",
+              "vite.config.js",
+              "tsconfig.json"
+            }:
+              return "build-config"
+            if is_markdown(path):
+              return "root-markdown"
+            return "misc"
+
+          def any_match(predicate):
+            return any(predicate(p) for p in lowered_paths)
+
+          signals = {
+            "docs_content": any_match(lambda p: p.startswith("docs/") and is_markdown(p)),
+            "blog_content": any_match(lambda p: p.startswith("blog/") and is_markdown(p)),
+            "navigation_or_information_architecture": any_match(
+              lambda p: (
+                p in {"sidebars.js", "sidebars.ts", "mkdocs.yml", "docusaurus.config.js", "docusaurus.config.ts"}
+                or "sidebar" in p
+                or "nav" in p
+                or "navigation" in p
+              )
+            ),
+            "landing_or_route_structure": any_match(
+              lambda p: p.startswith("src/pages/") or p.startswith("pages/") or p.startswith("app/")
+            ),
+            "theme_or_ui": any_match(
+              lambda p: (
+                p.startswith("src/components/")
+                or p.startswith("components/")
+                or p.startswith("src/theme/")
+                or p.startswith("src/css/")
+                or p.endswith(".css")
+                or p.endswith(".scss")
+              )
+            ),
+            "static_assets": any_match(lambda p: p.startswith("static/") or p.startswith("public/")),
+            "automation": any_match(lambda p: p.startswith(".github/workflows/")),
+            "build_or_tooling": any_match(
+              lambda p: p in {
+                "package.json",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "tsconfig.json",
+                "astro.config.mjs",
+                "astro.config.js",
+                "vite.config.ts",
+                "vite.config.js",
+                "next.config.js"
+              }
+            ),
+            "root_docs": any_match(lambda p: "/" not in p and is_markdown(p)),
+          }
+
+          bucket_counts = dict(Counter(bucket_for(path) for path in changed_files))
+
+          context_files_to_review = []
+          context_reasons = []
+
+          def add_context_file(path: str, reason: str) -> None:
+            if path not in context_files_to_review:
+              context_files_to_review.append(path)
+            context_reasons.append({"path": path, "reason": reason})
+
+          if changed_files:
+            add_context_file(
+              "SYNC/DOCS_SYNC_STATUS.md",
+              "Docs repo changes should update documentation sync state in the context repo."
+            )
+            add_context_file(
+              "CURRENT/RECENT_CHANGES.md",
+              "Recent docs-repo changes should be reflected in the continuity record."
+            )
+
+          if signals["docs_content"] or signals["blog_content"] or signals["root_docs"]:
+            add_context_file(
+              "SYNC/DRIFT_LOG.md",
+              "Documentation content changes may require reconciliation against implementation and continuity records."
+            )
+
+          if signals["navigation_or_information_architecture"] or signals["landing_or_route_structure"]:
+            add_context_file(
+              "SYSTEM/REPO_MAP.md",
+              "Docs navigation or route changes can affect how users and LLMs locate canonical documentation."
+            )
+            add_context_file(
+              "BOOTSTRAP_PROMPTS/DOCS_MODE.md",
+              "Documentation navigation changes may affect how docs-oriented chat sessions should be bootstrapped."
+            )
+
+          if signals["theme_or_ui"]:
+            add_context_file(
+              "SYSTEM/ARCHITECTURE_SUMMARY.md",
+              "Documentation surface behavior or structure may need architectural continuity notes if presentation assumptions changed."
+            )
+
+          if signals["automation"] or signals["build_or_tooling"]:
+            add_context_file(
+              "SYSTEM/WORKFLOW_MANIFEST.md",
+              "Docs build or workflow changes may require workflow inventory updates."
+            )
+            add_context_file(
+              "SYSTEM/AUTOMATION_BLUEPRINT.md",
+              "Automation behavior changes may require blueprint updates."
+            )
+
+          if changed_files and not any(is_markdown(path) for path in changed_files):
+            add_context_file(
+              "CURRENT/NEXT_ACTIONS.md",
+              "Non-content docs changes were detected; follow-up validation may need explicit tracking."
+            )
+
+          summary_points = []
+          if not changed_files:
+            summary_points.append("No changed files were detected in the resolved diff range.")
+          else:
+            summary_points.append("Documentation-layer changes were detected in the docs repo.")
+            if signals["docs_content"]:
+              summary_points.append("Published documentation content changed.")
+            if signals["blog_content"]:
+              summary_points.append("Blog or update content changed.")
+            if signals["navigation_or_information_architecture"]:
+              summary_points.append("Navigation or information architecture changed.")
+            if signals["landing_or_route_structure"]:
+              summary_points.append("Landing or route structure changed.")
+            if signals["theme_or_ui"]:
+              summary_points.append("Theme, styling, or UI surface behavior changed.")
+            if signals["static_assets"]:
+              summary_points.append("Static assets changed.")
+            if signals["automation"]:
+              summary_points.append("Docs-repo automation changed.")
+            if signals["build_or_tooling"]:
+              summary_points.append("Docs build or tooling changed.")
+            if signals["root_docs"]:
+              summary_points.append("Root-level documentation changed.")
+
+          packet = {
+            "repository": os.environ.get("REPOSITORY", ""),
+            "event_name": os.environ.get("EVENT_NAME", ""),
+            "run_url": f"{os.environ.get('SERVER_URL', '')}/{os.environ.get('REPOSITORY', '')}/actions/runs/{os.environ.get('RUN_ID', '')}",
+            "run_number": os.environ.get("RUN_NUMBER", ""),
+            "pull_request_number": os.environ.get("PR_NUMBER", ""),
+            "base": {
+              "label": os.environ.get("BASE_LABEL", ""),
+              "sha": os.environ.get("BASE_SHA", ""),
+            },
+            "head": {
+              "label": os.environ.get("HEAD_LABEL", ""),
+              "sha": os.environ.get("HEAD_SHA", ""),
+            },
+            "changed_file_count": len(changed_files),
+            "changed_files": changed_files,
+            "commits": commits,
+            "diff_shortstat": shortstat,
+            "bucket_counts": bucket_counts,
+            "signals": signals,
+            "summary_points": summary_points,
+            "recommended_context_updates": context_reasons,
+            "boundary_note": (
+              "This workflow generates a review artifact only. "
+              "It does not commit to the docs repo, does not write to the source repo, "
+              "and does not write to the context repo."
+            ),
+          }
+
+          json_path = artifacts_dir / "docs-context-packet.json"
+          json_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
+
+          md_lines = []
+          md_lines.append("# Docs-to-Context Handoff Packet")
+          md_lines.append("")
+          md_lines.append("> Generated CI artifact only. Review manually before updating the context repo.")
+          md_lines.append("")
+          md_lines.append("## Boundary note")
+          md_lines.append("")
+          md_lines.append(packet["boundary_note"])
+          md_lines.append("")
+          md_lines.append("## Docs event")
+          md_lines.append("")
+          md_lines.append(f"- **Repository:** `{packet['repository']}`")
+          md_lines.append(f"- **Trigger:** `{packet['event_name']}`")
+          if packet["pull_request_number"]:
+            md_lines.append(f"- **Pull request:** `#{packet['pull_request_number']}`")
+          md_lines.append(f"- **Compare:** `{packet['base']['label']}` → `{packet['head']['label']}`")
+          md_lines.append(f"- **Base SHA:** `{packet['base']['sha']}`")
+          md_lines.append(f"- **Head SHA:** `{packet['head']['sha']}`")
+          md_lines.append(f"- **Run number:** `{packet['run_number']}`")
+          md_lines.append(f"- **Run URL:** `{packet['run_url']}`")
+          md_lines.append("")
+          md_lines.append("## Summary")
+          md_lines.append("")
+          for item in summary_points:
+            md_lines.append(f"- {item}")
+          md_lines.append("")
+          if shortstat:
+            md_lines.append(f"- **Diff shortstat:** {shortstat}")
+            md_lines.append("")
+          md_lines.append("## Changed area buckets")
+          md_lines.append("")
+          if bucket_counts:
+            for bucket, count in sorted(bucket_counts.items()):
+              md_lines.append(f"- `{bucket}`: {count}")
+          else:
+            md_lines.append("- No changed files detected.")
+          md_lines.append("")
+          md_lines.append("## Suggested context repo files to review")
+          md_lines.append("")
+          if context_reasons:
+            seen = set()
+            for item in context_reasons:
+              key = (item["path"], item["reason"])
+              if key in seen:
+                continue
+              seen.add(key)
+              md_lines.append(f"- `{item['path']}` — {item['reason']}")
+          else:
+            md_lines.append("- None")
+          md_lines.append("")
+          md_lines.append("## Commit list")
+          md_lines.append("")
+          if commits:
+            for commit in commits[:50]:
+              md_lines.append(f"- `{commit}`")
+            if len(commits) > 50:
+              md_lines.append(f"- _{len(commits) - 50} additional commits omitted from markdown artifact_")
+          else:
+            md_lines.append("- None")
+          md_lines.append("")
+          md_lines.append("## Changed files")
+          md_lines.append("")
+          if changed_files:
+            for path in changed_files:
+              md_lines.append(f"- `{path}`")
+          else:
+            md_lines.append("- None")
+          md_lines.append("")
+          md_lines.append("## Intended use")
+          md_lines.append("")
+          md_lines.append("- Use this packet as input when updating the context repo.")
+          md_lines.append("- Do not treat this generated artifact as a substitute for canonical context documents.")
+          md_lines.append("- Preserve repo authority boundaries: docs owns documentation truth; context owns continuity truth after human review.")
+          md_lines.append("")
+          md_lines.append("## Machine-readable artifact")
+          md_lines.append("")
+          md_lines.append("- `artifacts/docs-context-packet.json`")
+
+          md_path = artifacts_dir / "docs-context-packet.md"
+          md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+          print(f"markdown_path={md_path}")
+          print(f"json_path={json_path}")
+          PY
+
+      - name: Publish step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/docs-context-packet.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload context packet artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-context-packet
+          path: |
+            artifacts/docs-context-packet.md
+            artifacts/docs-context-packet.json
+            artifacts/changed-files.txt
+            artifacts/commit-list.txt
+            artifacts/diff-shortstat.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upsert pull request comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const marker = '<!-- docs-context-packet -->';
+            const path = 'artifacts/docs-context-packet.md';
+            let body = fs.readFileSync(path, 'utf8');
+
+            if (body.length > 60000) {
+              body = body.slice(0, 59000) + '\n\n_Comment truncated. See workflow artifacts for full packet._';
+            }
+
+            body = `${marker}\n${body}`;
+
+            const issue_number = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100
+              }
+            );
+
+            const existing = comments.find(comment =>
+              comment.user &&
+              comment.user.type === 'Bot' &&
+              typeof comment.body === 'string' &&
+              comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }

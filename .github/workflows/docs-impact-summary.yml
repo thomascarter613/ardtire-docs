@@ -1,0 +1,492 @@
+name: Docs Impact Summary
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    branches:
+      - main
+      - master
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Optional base ref or SHA to diff from"
+        required: false
+        default: ""
+      head_ref:
+        description: "Optional head ref or SHA to diff to"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: docs-impact-summary-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  summarize-docs-impact:
+    name: Summarize documentation impact
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve diff range
+        id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base_sha="${{ github.event.pull_request.base.sha }}"
+            head_sha="${{ github.event.pull_request.head.sha }}"
+            base_label="${{ github.event.pull_request.base.ref }}"
+            head_label="${{ github.event.pull_request.head.ref }}"
+            pr_number="${{ github.event.pull_request.number }}"
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            base_sha="${{ github.event.before }}"
+            head_sha="${{ github.sha }}"
+            base_label="${{ github.event.repository.default_branch }}"
+            head_label="${{ github.ref_name }}"
+            pr_number=""
+
+            if [[ "$base_sha" == "$ZERO_SHA" || -z "$base_sha" ]]; then
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+              fi
+            fi
+          else
+            input_base="${{ github.event.inputs.base_ref }}"
+            input_head="${{ github.event.inputs.head_ref }}"
+            pr_number=""
+
+            if [[ -n "$input_base" ]]; then
+              base_sha="$(git rev-parse "$input_base")"
+              base_label="$input_base"
+            else
+              if git rev-parse HEAD~1 >/dev/null 2>&1; then
+                base_sha="$(git rev-parse HEAD~1)"
+                base_label="HEAD~1"
+              else
+                base_sha="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+                base_label="initial-commit"
+              fi
+            fi
+
+            if [[ -n "$input_head" ]]; then
+              head_sha="$(git rev-parse "$input_head")"
+              head_label="$input_head"
+            else
+              head_sha="$(git rev-parse HEAD)"
+              head_label="HEAD"
+            fi
+          fi
+
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "base_label=$base_label" >> "$GITHUB_OUTPUT"
+          echo "head_label=$head_label" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
+      - name: Collect changed files
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+
+          git diff --name-only "${{ steps.range.outputs.base_sha }}" "${{ steps.range.outputs.head_sha }}" \
+            | sed '/^\s*$/d' > artifacts/changed-files.txt || true
+
+          if [[ -s artifacts/changed-files.txt ]]; then
+            count="$(wc -l < artifacts/changed-files.txt | tr -d ' ')"
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "count=$count" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate docs impact summary
+        id: summary
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          BASE_SHA: ${{ steps.range.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head_sha }}
+          BASE_LABEL: ${{ steps.range.outputs.base_label }}
+          HEAD_LABEL: ${{ steps.range.outputs.head_label }}
+          PR_NUMBER: ${{ steps.range.outputs.pr_number }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          python <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          artifacts_dir = Path("artifacts")
+          changed_file_path = artifacts_dir / "changed-files.txt"
+          changed_files = []
+
+          if changed_file_path.exists():
+            changed_files = [
+              line.strip()
+              for line in changed_file_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+            ]
+
+          lowered_paths = [p.lower() for p in changed_files]
+
+          def is_markdown(path: str) -> bool:
+            p = path.lower()
+            return p.endswith(".md") or p.endswith(".mdx")
+
+          def bucket_for(path: str) -> str:
+            p = path.lower()
+            if p.startswith("docs/"):
+              return "docs-content"
+            if p.startswith("blog/"):
+              return "blog-content"
+            if p.startswith("src/pages/") or p.startswith("pages/") or p.startswith("app/"):
+              return "page-routes"
+            if p.startswith("src/components/") or p.startswith("src/theme/") or p.startswith("components/"):
+              return "theme-components"
+            if p.startswith("src/css/") or p.endswith(".css") or p.endswith(".scss"):
+              return "styles"
+            if p.startswith("static/") or p.startswith("public/"):
+              return "static-assets"
+            if p.startswith(".github/workflows/"):
+              return "automation"
+            if p in {
+              "package.json",
+              "package-lock.json",
+              "pnpm-lock.yaml",
+              "yarn.lock",
+              "docusaurus.config.js",
+              "docusaurus.config.ts",
+              "sidebars.js",
+              "sidebars.ts",
+              "mkdocs.yml",
+              "astro.config.mjs",
+              "astro.config.js",
+              "next.config.js",
+              "vite.config.ts",
+              "vite.config.js",
+              "tsconfig.json"
+            }:
+              return "build-config"
+            if is_markdown(path):
+              return "root-markdown"
+            return "misc"
+
+          def any_match(predicate):
+            return any(predicate(p) for p in lowered_paths)
+
+          signals = {
+            "docs_content": any_match(lambda p: p.startswith("docs/") and is_markdown(p)),
+            "blog_content": any_match(lambda p: p.startswith("blog/") and is_markdown(p)),
+            "navigation_or_information_architecture": any_match(
+              lambda p: (
+                p in {"sidebars.js", "sidebars.ts", "mkdocs.yml", "docusaurus.config.js", "docusaurus.config.ts"}
+                or "sidebar" in p
+                or "nav" in p
+                or "navigation" in p
+              )
+            ),
+            "landing_or_route_structure": any_match(
+              lambda p: p.startswith("src/pages/") or p.startswith("pages/") or p.startswith("app/")
+            ),
+            "theme_or_ui": any_match(
+              lambda p: (
+                p.startswith("src/components/")
+                or p.startswith("components/")
+                or p.startswith("src/theme/")
+                or p.startswith("src/css/")
+                or p.endswith(".css")
+                or p.endswith(".scss")
+              )
+            ),
+            "static_assets": any_match(lambda p: p.startswith("static/") or p.startswith("public/")),
+            "automation": any_match(lambda p: p.startswith(".github/workflows/")),
+            "build_or_tooling": any_match(
+              lambda p: p in {
+                "package.json",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "tsconfig.json",
+                "astro.config.mjs",
+                "astro.config.js",
+                "vite.config.ts",
+                "vite.config.js",
+                "next.config.js"
+              }
+            ),
+            "root_docs": any_match(lambda p: "/" not in p and is_markdown(p)),
+          }
+
+          bucket_counts = dict(Counter(bucket_for(path) for path in changed_files))
+
+          likely_surfaces = []
+          recommendations = []
+
+          def add_once(target_list, value):
+            if value not in target_list:
+              target_list.append(value)
+
+          if not changed_files:
+            add_once(recommendations, "No changed files were detected in the resolved diff range.")
+          else:
+            add_once(
+              recommendations,
+              "Treat this summary as generated CI output only; it is not a canonical continuity record."
+            )
+
+          if signals["docs_content"]:
+            add_once(likely_surfaces, "published documentation content pages")
+            add_once(recommendations, "Review changed docs pages for accuracy, broken links, and information architecture consistency.")
+
+          if signals["blog_content"]:
+            add_once(likely_surfaces, "blog or update content")
+            add_once(recommendations, "Review publish timing, chronology, and frontmatter consistency for blog content.")
+
+          if signals["navigation_or_information_architecture"]:
+            add_once(likely_surfaces, "site navigation and information architecture")
+            add_once(recommendations, "Check sidebar, nav, route hierarchy, and discoverability implications.")
+
+          if signals["landing_or_route_structure"]:
+            add_once(likely_surfaces, "landing pages or routed page surfaces")
+            add_once(recommendations, "Verify route changes, page rendering, and entry-point clarity for users.")
+
+          if signals["theme_or_ui"]:
+            add_once(likely_surfaces, "theme, layout, styling, or reusable UI surfaces")
+            add_once(recommendations, "Review visual regressions and accessibility impacts in rendered documentation.")
+
+          if signals["static_assets"]:
+            add_once(likely_surfaces, "images and static asset delivery")
+            add_once(recommendations, "Verify asset references, load paths, and image rendering behavior.")
+
+          if signals["automation"] or signals["build_or_tooling"]:
+            add_once(likely_surfaces, "docs build and publication pipeline")
+            add_once(recommendations, "Validate build, deploy, and preview behavior after tooling or workflow changes.")
+
+          if signals["root_docs"]:
+            add_once(likely_surfaces, "root-level repository documentation")
+            add_once(recommendations, "Check whether README or root guidance needs corresponding site-level updates.")
+
+          if changed_files and not likely_surfaces:
+            add_once(likely_surfaces, "miscellaneous documentation repository surfaces")
+
+          if changed_files and not any(is_markdown(path) for path in changed_files):
+            add_once(recommendations, "No markdown or MDX changes were detected; verify whether non-content changes still affect published docs.")
+
+          impact_level = "none"
+          if not changed_files:
+            impact_level = "none"
+          elif signals["navigation_or_information_architecture"] or signals["landing_or_route_structure"] or signals["build_or_tooling"]:
+            impact_level = "high"
+          elif signals["docs_content"] or signals["theme_or_ui"] or signals["static_assets"] or signals["blog_content"]:
+            impact_level = "medium"
+          else:
+            impact_level = "low"
+
+          payload = {
+            "repository": os.environ.get("REPOSITORY", ""),
+            "event_name": os.environ.get("EVENT_NAME", ""),
+            "run_url": f"{os.environ.get('SERVER_URL', '')}/{os.environ.get('REPOSITORY', '')}/actions/runs/{os.environ.get('RUN_ID', '')}",
+            "run_number": os.environ.get("RUN_NUMBER", ""),
+            "ref_name": os.environ.get("REF_NAME", ""),
+            "pull_request_number": os.environ.get("PR_NUMBER", ""),
+            "base": {
+              "label": os.environ.get("BASE_LABEL", ""),
+              "sha": os.environ.get("BASE_SHA", ""),
+            },
+            "head": {
+              "label": os.environ.get("HEAD_LABEL", ""),
+              "sha": os.environ.get("HEAD_SHA", ""),
+            },
+            "changed_file_count": len(changed_files),
+            "changed_files": changed_files,
+            "bucket_counts": bucket_counts,
+            "signals": signals,
+            "likely_surfaces": likely_surfaces,
+            "impact_level": impact_level,
+            "recommendations": recommendations,
+            "boundary_note": (
+              "This workflow summarizes impact only within the canonical documentation publishing layer. "
+              "It does not write to the source repo and does not write to the context repo."
+            ),
+          }
+
+          json_path = artifacts_dir / "docs-impact-summary.json"
+          json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+          lines = []
+          lines.append("# Docs Impact Summary")
+          lines.append("")
+          lines.append("## Boundary note")
+          lines.append("")
+          lines.append(payload["boundary_note"])
+          lines.append("")
+          lines.append("## Run")
+          lines.append("")
+          lines.append(f"- **Repository:** `{payload['repository']}`")
+          lines.append(f"- **Trigger:** `{payload['event_name']}`")
+          if payload["pull_request_number"]:
+            lines.append(f"- **Pull request:** `#{payload['pull_request_number']}`")
+          lines.append(f"- **Compare:** `{payload['base']['label']}` → `{payload['head']['label']}`")
+          lines.append(f"- **Base SHA:** `{payload['base']['sha']}`")
+          lines.append(f"- **Head SHA:** `{payload['head']['sha']}`")
+          lines.append(f"- **Changed files:** `{payload['changed_file_count']}`")
+          lines.append(f"- **Impact level:** `{payload['impact_level']}`")
+          lines.append(f"- **Run URL:** `{payload['run_url']}`")
+          lines.append("")
+          lines.append("## Likely affected surfaces")
+          lines.append("")
+          if likely_surfaces:
+            for surface in likely_surfaces:
+              lines.append(f"- {surface}")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Signals")
+          lines.append("")
+          lines.append("| Signal | Detected |")
+          lines.append("|---|---|")
+          for key, label in [
+            ("docs_content", "docs content"),
+            ("blog_content", "blog content"),
+            ("navigation_or_information_architecture", "navigation / information architecture"),
+            ("landing_or_route_structure", "landing / route structure"),
+            ("theme_or_ui", "theme / UI"),
+            ("static_assets", "static assets"),
+            ("automation", "automation"),
+            ("build_or_tooling", "build / tooling"),
+            ("root_docs", "root-level docs"),
+          ]:
+            lines.append(f"| {label} | {'yes' if signals[key] else 'no'} |")
+          lines.append("")
+          lines.append("## Changed area buckets")
+          lines.append("")
+          if bucket_counts:
+            for bucket, count in sorted(bucket_counts.items()):
+              lines.append(f"- `{bucket}`: {count}")
+          else:
+            lines.append("- No changed files detected.")
+          lines.append("")
+          lines.append("## Recommendations")
+          lines.append("")
+          for item in recommendations:
+            lines.append(f"- {item}")
+          lines.append("")
+          lines.append("## Changed files")
+          lines.append("")
+          if changed_files:
+            for path in changed_files:
+              lines.append(f"- `{path}`")
+          else:
+            lines.append("- None")
+          lines.append("")
+          lines.append("## Machine-readable artifact")
+          lines.append("")
+          lines.append("- `artifacts/docs-impact-summary.json`")
+
+          md_path = artifacts_dir / "docs-impact-summary.md"
+          md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat artifacts/docs-impact-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload impact summary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-impact-summary
+          path: |
+            artifacts/docs-impact-summary.md
+            artifacts/docs-impact-summary.json
+            artifacts/changed-files.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upsert pull request comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const marker = '<!-- docs-impact-summary -->';
+            const path = 'artifacts/docs-impact-summary.md';
+            let body = fs.readFileSync(path, 'utf8');
+
+            if (body.length > 60000) {
+              body = body.slice(0, 59000) + '\n\n_Comment truncated. See workflow artifacts for full summary._';
+            }
+
+            body = `${marker}\n${body}`;
+
+            const issue_number = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              {
+                owner,
+                repo,
+                issue_number,
+                per_page: 100
+              }
+            );
+
+            const existing = comments.find(comment =>
+              comment.user &&
+              comment.user.type === 'Bot' &&
+              typeof comment.body === 'string' &&
+              comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }
